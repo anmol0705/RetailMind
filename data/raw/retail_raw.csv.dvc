@@ -1,0 +1,5 @@
+outs:
+- md5: 7665974d6f0d85c1744112a2a267506b
+  size: 46403334
+  hash: md5
+  path: retail_raw.csv
