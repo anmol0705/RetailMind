@@ -2,7 +2,11 @@
   "permissions": {
     "allow": [
       "Bash(retail/Scripts/python.exe -m ensurepip --upgrade)",
-      "Bash(retail/Scripts/python.exe -m pip install --upgrade pip)"
+      "Bash(retail/Scripts/python.exe -m pip install --upgrade pip)",
+      "Bash(python src/models/train.py)",
+      "Bash(pip install:*)",
+      "Bash(curl -s http://localhost:8000/health)",
+      "Bash(python -c \":*)"
     ]
   }
 }

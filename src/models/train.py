@@ -1,6 +1,5 @@
 import sys
 import os
-
 sys.path.insert(0, os.path.dirname(__file__))
 
 import torch
@@ -11,11 +10,8 @@ import mlflow.pytorch
 import yaml
 import time
 from torch_geometric.utils import to_undirected
-
 from lightgcn import LightGCN
 
-
-# ── Config ───────────────────────────────────────────────────────────────────
 
 def load_config() -> dict:
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -28,83 +24,64 @@ def load_config() -> dict:
     return cfg
 
 
-# ── Data ─────────────────────────────────────────────────────────────────────
-
 def load_graph(train_path: str, test_path: str):
     train_df = pd.read_csv(train_path)
     test_df  = pd.read_csv(test_path)
-
     src = torch.tensor(train_df["customer_idx"].values, dtype=torch.long)
     dst = torch.tensor(train_df["product_idx"].values,  dtype=torch.long)
     edge_index = to_undirected(torch.stack([src, dst], dim=0))
-
     return edge_index, train_df, test_df
 
-
-# ── Negative sampling ─────────────────────────────────────────────────────────
 
 def sample_negatives(pos_df: pd.DataFrame,
                      all_product_indices: np.ndarray) -> tuple:
     """
-    For every positive (customer, product) pair, sample one product
-    the customer has NOT purchased. Required for BPR loss.
-
-    Why: LightGCN learns by contrast. It needs to see what a customer
-    DIDN'T buy alongside what they DID buy, so it can push purchased
-    item scores higher than random item scores.
+    Simple uniform random negative sampling.
+    This is what worked. No popularity weighting.
     """
     purchased = pos_df.groupby("customer_idx")["product_idx"].apply(set).to_dict()
 
-    users, pos_items, neg_items = [], [], []
+    users     = pos_df["customer_idx"].values.astype(np.int64)
+    pos_items = pos_df["product_idx"].values.astype(np.int64)
+    n         = len(users)
+
     rng = np.random.default_rng()
 
-    for row in pos_df.itertuples(index=False):
-        u, i = int(row.customer_idx), int(row.product_idx)
-        bought = purchased.get(u, set())
+    # Sample 10 candidates per row in one vectorised call
+    neg_candidates = rng.integers(
+        low  = int(all_product_indices[0]),
+        high = int(all_product_indices[-1]) + 1,
+        size = (n, 10)
+    )
 
-        for _ in range(20):
-            neg = int(rng.choice(all_product_indices))
-            if neg not in bought:
-                users.append(u)
-                pos_items.append(i)
-                neg_items.append(neg)
+    neg_items = np.empty(n, dtype=np.int64)
+    fallback  = int(all_product_indices[0])
+
+    for i in range(n):
+        u      = users[i]
+        bought = purchased.get(u, set())
+        chosen = fallback
+        for cand in neg_candidates[i]:
+            if int(cand) not in bought:
+                chosen = int(cand)
                 break
+        neg_items[i] = chosen
 
     return (torch.tensor(users,     dtype=torch.long),
             torch.tensor(pos_items, dtype=torch.long),
             torch.tensor(neg_items, dtype=torch.long))
 
 
-# ── BPR loss ──────────────────────────────────────────────────────────────────
-
 def bpr_loss(pos_scores: torch.Tensor, neg_scores: torch.Tensor,
              model: LightGCN, reg_weight: float) -> torch.Tensor:
-    """
-    Bayesian Personalised Ranking loss.
-
-    Intuition: for every user, score(item they bought) should be higher
-    than score(random item they didn't buy). BPR optimises exactly that
-    probability via log-sigmoid of the score difference.
-
-    reg_weight: L2 penalty on embeddings to prevent overfitting.
-    """
     loss = -torch.log(torch.sigmoid(pos_scores - neg_scores) + 1e-8).mean()
     reg  =  reg_weight * model.embedding.weight.norm(2).pow(2) / 2
     return loss + reg
 
 
-# ── Evaluation ────────────────────────────────────────────────────────────────
-
 def evaluate(model: LightGCN, edge_index: torch.Tensor,
              test_df: pd.DataFrame, all_product_indices: torch.Tensor,
              top_k: int) -> dict:
-    """
-    Recall@K: fraction of test purchases that appear in top-K recommendations.
-    NDCG@K  : same but rewards placing correct items higher in the list.
-
-    Both are standard metrics for recommender systems evaluation.
-    A random recommender gets ~0.001. Good models reach 0.08-0.15 on this dataset.
-    """
     model.eval()
     with torch.no_grad():
         emb = model(edge_index)
@@ -134,11 +111,9 @@ def evaluate(model: LightGCN, edge_index: torch.Tensor,
     }
 
 
-# ── Train ─────────────────────────────────────────────────────────────────────
-
 def train():
     cfg = load_config()
-    print("Config loaded:")
+    print("Config:")
     for k, v in cfg.items():
         print(f"  {k}: {v}")
 
@@ -149,24 +124,30 @@ def train():
     num_nodes           = n_customers + n_products
     all_product_indices = torch.arange(n_customers, num_nodes, dtype=torch.long)
 
+    # Sanity check — print a few edge values to confirm graph is correct
+    print(f"\nEdge index shape : {edge_index.shape}")
+    print(f"Edge index range : src [{edge_index[0].min()}, {edge_index[0].max()}]"
+          f" dst [{edge_index[1].min()}, {edge_index[1].max()}]")
+    print(f"Product idx range: [{int(all_product_indices[0])}, {int(all_product_indices[-1])}]")
+    print(f"Train edges      : {len(train_df):,}")
+    print(f"Test edges       : {len(test_df):,}")
+
     model     = LightGCN(num_nodes, cfg["embedding_dim"], cfg["num_layers"])
     optimiser = torch.optim.Adam(model.parameters(), lr=cfg["lr"])
 
     total_params = sum(p.numel() for p in model.parameters())
     print(f"\nLightGCN | nodes={num_nodes} | dim={cfg['embedding_dim']} "
-          f"| layers={cfg['num_layers']} | params={total_params:,}")
+          f"| layers={cfg['num_layers']} | params={total_params:,}\n")
 
     os.makedirs(cfg["model_dir"], exist_ok=True)
 
-    # ── MLflow setup ──────────────────────────────────────────────────────────
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     mlflow.set_tracking_uri(f"file:///{root}/mlruns")
     mlflow.set_experiment("retailmind-lightgcn")
 
-    # Define these outside the loop so the final print always works
     recall_key    = f"recall@{cfg['top_k']}"
     ndcg_key      = f"ndcg@{cfg['top_k']}"
-    recall_mlflow = f"recall_at_{cfg['top_k']}"   # MLflow forbids '@'
+    recall_mlflow = f"recall_at_{cfg['top_k']}"
     ndcg_mlflow   = f"ndcg_at_{cfg['top_k']}"
 
     with mlflow.start_run():
@@ -178,17 +159,18 @@ def train():
             "reg_weight":    cfg["reg_weight"],
             "top_k":         cfg["top_k"],
             "num_nodes":     num_nodes,
-            "n_customers":   n_customers,
-            "n_products":    n_products,
         })
 
         best_recall  = 0.0
         best_pt_path = os.path.join(cfg["model_dir"], "lightgcn_best.pt")
+        patience     = cfg.get("patience", 10)
+        no_improve   = 0
 
         for epoch in range(1, cfg["epochs"] + 1):
             model.train()
             t0 = time.time()
 
+            # Simple uniform negatives — no popularity weighting
             users, pos_items, neg_items = sample_negatives(
                 train_df, all_product_indices.numpy()
             )
@@ -200,12 +182,11 @@ def train():
             optimiser.zero_grad()
             loss.backward()
             optimiser.step()
+            # NO scheduler — plain Adam with fixed lr
 
             if epoch % cfg["eval_every"] == 0:
-                metrics = evaluate(
-                    model, edge_index, test_df, all_product_indices, cfg["top_k"]
-                )
-
+                metrics  = evaluate(model, edge_index, test_df,
+                                    all_product_indices, cfg["top_k"])
                 loss_val = float(loss.detach())
 
                 mlflow.log_metrics({
@@ -222,8 +203,15 @@ def train():
 
                 if metrics[recall_key] > best_recall:
                     best_recall = metrics[recall_key]
+                    no_improve  = 0
                     torch.save(model.state_dict(), best_pt_path)
                     print(f"  ✓ best model saved  ({recall_key}={best_recall:.4f})")
+                else:
+                    no_improve += 1
+                    if no_improve >= patience:
+                        print(f"\n  Early stopping at epoch {epoch} "
+                              f"(no improvement for {patience} evals)")
+                        break
 
         mlflow.log_artifact(best_pt_path)
         mlflow.pytorch.log_model(model, "lightgcn_model")
